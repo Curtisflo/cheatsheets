@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""
+cheatsheet — generate a print-ready HTML cheat sheet from a YAML content file.
+Run `cheatsheet --help` for full usage.
+"""
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    print("Error: PyYAML is required. Install it with: pip install pyyaml", file=sys.stderr)
+    sys.exit(1)
+
+# ─── Constants ────────────────────────────────────────────────────────────────
+
+SHEETS_DIR   = Path("~/Developer/cheatsheets").expanduser()
+SCRIPT_PATH  = Path("~/bin/cheatsheet").expanduser()
+
+PAGE_SIZES = {
+    "a4":     (210.0, 297.0),
+    "letter": (215.9, 279.4),
+}
+
+PAGE_MARGIN  = 5.0   # mm, all sides
+GUTTER       = 4.0   # mm, between cards
+CARD_PADDING = 4.0   # mm, inside each card
+
+SCAFFOLD_YAML = """\
+config:
+  title: "{name}"
+  page: A4          # A4 | letter
+  layout: "2x1"     # 1x1 | 2x1 | 2x2 | NxM
+  font_size: 8      # pt
+
+cards:
+  - title: "{name} · Card 1"
+    sections:
+      - title: "Section Title"
+        rows:
+          - cmd: "command"
+            desc: "what it does — **bold** words with **asterisks**"
+          - cmd: "another cmd"
+            desc: "description"
+          - note: "A note row spans the full width with no cmd column. Good for context."
+
+  - title: "{name} · Card 2"
+    sections:
+      - title: "Section Title"
+        rows:
+          - cmd: "command"
+            desc: "description"
+"""
+
+HELP = """\
+cheatsheet — generate a print-ready HTML cheat sheet from a YAML content file.
+
+USAGE
+    cheatsheet <name>               resolve ~/Developer/cheatsheets/<name>.yaml
+    cheatsheet <path/to/file.yaml>  use explicit path
+    cheatsheet --list               list all sheets in ~/Developer/cheatsheets/
+    cheatsheet new <name>           scaffold a new YAML in ~/Developer/cheatsheets/
+    cheatsheet --help               show this message
+
+EXAMPLES
+    cheatsheet terminal
+    cheatsheet new git
+    cheatsheet --list
+
+KEY FILES
+    Script:       ~/bin/cheatsheet
+    Cheatsheets:  ~/Developer/cheatsheets/
+    Terminal:     ~/Developer/cheatsheets/terminal.yaml
+
+OUTPUT
+    Writes <sheet>.html next to the YAML file and opens it in the browser.
+    Print at 100% scale, no margins — fills the page exactly.
+
+YAML SCHEMA
+    config:
+      title:      Sheet title (appears in each card header)
+      page:       A4 (default) | letter
+      layout:     Card grid — 1x1 | 2x1 (default) | 2x2 | NxM
+      font_size:  Base size in pt (default: 8)
+
+    cards:
+      - title: "Card Title"
+        sections:
+          - title: "Section Header"
+            rows:
+              - cmd: "Ctrl+A"
+                desc: "jump to **start** of line"
+              - note: "Full-width prose row — no cmd column. Use for context/tips."
+
+MARKUP
+    **bold** in desc and note fields → <b>bold</b>
+    cmd fields always render monospace bold (no markup needed)
+"""
+
+
+# ─── Dimension math ───────────────────────────────────────────────────────────
+
+def compute_dimensions(page: str, layout: str) -> dict:
+    key = page.lower()
+    if key not in PAGE_SIZES:
+        raise ValueError(f"Unknown page size '{page}'. Use: {', '.join(PAGE_SIZES)}")
+
+    page_w, page_h = PAGE_SIZES[key]
+
+    try:
+        cols_s, rows_s = layout.lower().split("x")
+        cols, rows = int(cols_s), int(rows_s)
+    except (ValueError, AttributeError):
+        raise ValueError(f"Invalid layout '{layout}'. Use e.g. '2x1', '1x1', '2x2'")
+
+    card_w = (page_w - PAGE_MARGIN * 2 - GUTTER * (cols - 1)) / cols
+    card_h = (page_h - PAGE_MARGIN * 2 - GUTTER * (rows - 1)) / rows
+    inner_w = card_w - CARD_PADDING * 2
+    inner_h = card_h - CARD_PADDING * 2
+
+    return {
+        "page_w":       page_w,
+        "page_h":       page_h,
+        "page_margin":  PAGE_MARGIN,
+        "gutter":       GUTTER,
+        "card_padding": CARD_PADDING,
+        "card_w":       card_w,
+        "card_h":       card_h,
+        "inner_w":      inner_w,
+        "inner_h":      inner_h,
+        "cols":         cols,
+        "rows":         rows,
+        "page_size":    key.upper(),
+    }
+
+
+# ─── Rendering ────────────────────────────────────────────────────────────────
+
+def md_bold(text: str) -> str:
+    return re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', str(text))
+
+
+def render_section(section: dict) -> str:
+    title    = section.get("title", "")
+    rows     = section.get("rows", [])
+    row_html = ""
+
+    for row in rows:
+        if "note" in row:
+            row_html += f'      <tr><td class="note" colspan="2">{md_bold(row["note"])}</td></tr>\n'
+        else:
+            cmd  = str(row.get("cmd", ""))
+            desc = md_bold(row.get("desc", ""))
+            row_html += f'      <tr><td class="cmd">{cmd}</td><td class="desc">{desc}</td></tr>\n'
+
+    return f"""\
+  <div class="section">
+    <h2>{title}</h2>
+    <table>
+{row_html}    </table>
+  </div>
+"""
+
+
+def render_card(card: dict) -> str:
+    title    = card.get("title", "")
+    sections = card.get("sections", [])
+    body     = "".join(render_section(s) for s in sections)
+    return f"""\
+<div class="card">
+  <h1>{title}</h1>
+{body}</div>
+"""
+
+
+# ─── HTML template ────────────────────────────────────────────────────────────
+
+HTML_TEMPLATE = """\
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>{title}</title>
+<style>
+  /* ── Computed layout ──────────────────────────────────────────────────────
+     Page:         {page_size}  ({page_w}mm × {page_h}mm)
+     Page margin:  {page_margin}mm
+     Gutter:       {gutter}mm
+     Card:         {card_w:.2f}mm × {card_h:.2f}mm
+     Card padding: {card_padding}mm
+     Inner:        {inner_w:.2f}mm × {inner_h:.2f}mm
+     Layout:       {cols}×{rows}
+  ─────────────────────────────────────────────────────────────────────────── */
+
+  :root {{
+    --page-w:      {page_w}mm;
+    --page-h:      {page_h}mm;
+    --page-margin: {page_margin}mm;
+    --gutter:      {gutter}mm;
+    --card-w:      {card_w:.4f}mm;
+    --card-h:      {card_h:.4f}mm;
+    --card-pad:    {card_padding}mm;
+    --font-size:   {font_size}pt;
+  }}
+
+  @page {{ size: {page_size}; margin: 0; }}
+
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+
+  body {{
+    width: var(--page-w);
+    height: var(--page-h);
+    display: grid;
+    grid-template-columns: repeat({cols}, var(--card-w));
+    grid-template-rows: repeat({rows}, var(--card-h));
+    gap: var(--gutter);
+    padding: var(--page-margin);
+    font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+    font-size: var(--font-size);
+    line-height: 1.38;
+    color: #111;
+  }}
+
+  .card {{
+    width: var(--card-w);
+    height: var(--card-h);
+    padding: var(--card-pad);
+    border: 0.5px dashed #bbb;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    gap: 3.5pt;
+  }}
+
+  h1 {{
+    font-size: calc(var(--font-size) + 2pt);
+    font-weight: 800;
+    text-align: center;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    border-bottom: 1.5px solid #000;
+    padding-bottom: 2px;
+    margin-bottom: 1pt;
+    flex-shrink: 0;
+  }}
+
+  .section {{ flex-shrink: 0; }}
+
+  h2 {{
+    font-size: calc(var(--font-size) - 1pt);
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    background: #111;
+    color: #fff;
+    padding: 1.5px 3px;
+    margin-bottom: 1.5pt;
+  }}
+
+  table {{ width: 100%; border-collapse: collapse; }}
+
+  td {{
+    padding: 0.8px 1px;
+    vertical-align: top;
+  }}
+
+  td.cmd {{
+    font-family: 'Courier New', monospace;
+    font-size: calc(var(--font-size) - 0.5pt);
+    font-weight: 700;
+    white-space: nowrap;
+    padding-right: 5px;
+    color: #000;
+    width: 42%;
+  }}
+
+  td.desc {{ color: #222; }}
+
+  td.note {{
+    color: #444;
+    font-style: italic;
+    padding-top: 1.5pt;
+    padding-bottom: 1pt;
+  }}
+
+  b {{ font-weight: 700; }}
+</style>
+</head>
+<body>
+
+{cards}
+</body>
+</html>
+"""
+
+
+# ─── Commands ─────────────────────────────────────────────────────────────────
+
+def cmd_list():
+    sheets = sorted(SHEETS_DIR.glob("*.yaml"))
+    if not sheets:
+        print(f"No sheets found in {SHEETS_DIR}")
+        return
+    print(f"Sheets in {SHEETS_DIR}:")
+    for s in sheets:
+        print(f"  {s.stem}")
+
+
+def cmd_new(name: str):
+    SHEETS_DIR.mkdir(parents=True, exist_ok=True)
+    out = SHEETS_DIR / f"{name}.yaml"
+    if out.exists():
+        print(f"Error: {out} already exists", file=sys.stderr)
+        sys.exit(1)
+    out.write_text(SCAFFOLD_YAML.format(name=name.capitalize()))
+    print(f"Created: {out}")
+    print(f"Edit it, then run: cheatsheet {name}")
+
+
+def cmd_generate(arg: str):
+    # Bare name → look in SHEETS_DIR
+    p = Path(arg).expanduser()
+    if not p.suffix:
+        p = SHEETS_DIR / f"{arg}.yaml"
+    p = p.resolve()
+
+    if not p.exists():
+        print(f"Error: file not found: {p}", file=sys.stderr)
+        sys.exit(1)
+
+    with open(p) as f:
+        data = yaml.safe_load(f)
+
+    cfg       = data.get("config", {})
+    title     = cfg.get("title", "Cheat Sheet")
+    page      = cfg.get("page", "A4")
+    layout    = cfg.get("layout", "2x1")
+    font_size = float(cfg.get("font_size", 8))
+
+    dims       = compute_dimensions(page, layout)
+    cards_html = "\n".join(render_card(c) for c in data.get("cards", []))
+
+    html = HTML_TEMPLATE.format(
+        title=title,
+        font_size=font_size,
+        cards=cards_html,
+        **dims,
+    )
+
+    out_path = p.with_suffix(".html")
+    out_path.write_text(html)
+    print(f"Generated: {out_path}")
+    subprocess.run(["open", str(out_path)], check=False)
+
+
+# ─── Entry point ──────────────────────────────────────────────────────────────
+
+def main():
+    args = sys.argv[1:]
+
+    if not args or args[0] in ("-h", "--help"):
+        print(HELP)
+        sys.exit(0 if args else 1)
+
+    if args[0] == "--list":
+        cmd_list()
+    elif args[0] == "new":
+        if len(args) < 2:
+            print("Usage: cheatsheet new <name>", file=sys.stderr)
+            sys.exit(1)
+        cmd_new(args[1])
+    else:
+        cmd_generate(args[0])
+
+
+if __name__ == "__main__":
+    main()
